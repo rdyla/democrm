@@ -48,6 +48,21 @@ After a deploy to a fresh database, open the site and click **Load demo data**.
 
 Before a live call, edit a patient's phone to the number you'll call from so screen pop matches.
 
+## Managing the Zoom Contact Center tenant
+
+`scripts/zcc.mjs` is a small CLI for the Contact Center API (flows, queues, dispositions, variables) using a Server-to-Server OAuth app. Credentials come only from 1Password via `op run`; the secret and access token are never printed.
+
+```bash
+cp .env.zoom.example .env.zoom        # fill in op:// references (git-ignored)
+export MSYS_NO_PATHCONV=1             # Git Bash on Windows only: stops /paths being rewritten
+npm run -s zcc -- GET /_scopes                                   # scopes granted to the app
+npm run -s zcc -- GET "/contact_center/queues?page_size=100"
+npm run -s zcc -- GET --all "/contact_center/flows?page_size=300"
+npm run -s zcc -- PATCH /contact_center/queues/<queueId> @change.json
+```
+
+The Packet Fusion tenant is shared. Only change the demo's own resources (the "Dyla" flows and queues).
+
 ## REST API
 
 Base URL `https://<host>/api/v1`. Auth: `x-api-key: <EHR_API_KEY>` (or `Authorization: Bearer <key>`). Optional `x-client-name` header labels the caller in the request log and case notes. OpenAPI 3.0: `GET /api/v1/openapi.json` (public; import into Postman or a ZVA tool).
