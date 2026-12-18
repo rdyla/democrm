@@ -120,7 +120,7 @@ function renderConsentPage(clientName: string, params: AuthorizeParams) {
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Authorize ${safe(clientName)} — Acme CRM</title>
+<title>Authorize ${safe(clientName)} — UpScript Care Console</title>
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <style>
   :root { color-scheme: light; }
@@ -169,8 +169,8 @@ function renderConsentPage(clientName: string, params: AuthorizeParams) {
     font-size: 14px; font-weight: 500; cursor: pointer;
     border: 1px solid transparent;
   }
-  .approve { background: #2563eb; color: #fff; }
-  .approve:hover { background: #1d4ed8; }
+  .approve { background: #0e8a3b; color: #fff; }
+  .approve:hover { background: #0a7230; }
   .deny { background: #fff; color: #0f172a; border-color: #cbd5e1; }
   .deny:hover { background: #f1f5f9; }
   .meta { margin-top: 16px; font-size: 11px; color: #94a3b8; word-break: break-all; }
@@ -178,15 +178,15 @@ function renderConsentPage(clientName: string, params: AuthorizeParams) {
 </head>
 <body>
   <form class="card" method="post" action="/oauth/authorize">
-    <div class="logo"><span class="badge">A</span> Acme CRM</div>
+    <div class="logo"><span class="badge">U</span> UpScript Care Console</div>
     <h1>Authorize ${safe(clientName)}</h1>
-    <p class="sub">This MCP client is requesting access to the Acme CRM demo data.</p>
+    <p class="sub">This MCP client is requesting access to the UpScript EHR demo data (fictional patients).</p>
     <div class="panel">
       <strong>It will be able to:</strong>
       <ul>
-        <li>Read and search contacts</li>
+        <li>Read and search patient charts</li>
         <li>Read recent Zoom Contact Center call activity</li>
-        <li>Create and update contacts</li>
+        <li>Create and update cases</li>
         <li>Append notes to logged calls</li>
       </ul>
     </div>

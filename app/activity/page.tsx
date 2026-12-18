@@ -1,49 +1,35 @@
-import { listContacts } from "@/lib/contacts";
-import { listRecentActivity } from "@/lib/db";
+import type { Metadata } from "next";
+import { listPatients, fullName } from "@/lib/patients";
+import { listRecentActivity } from "@/lib/calls";
+import { listCases } from "@/lib/cases";
 import { ActivityRow } from "@/components/ActivityRow";
+import { AutoRefresh } from "@/components/AutoRefresh";
+import { EmptyState, PageHeader } from "@/components/ui";
 
 export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "Call log" };
 
 export default async function ActivityPage() {
-  let contacts: Awaited<ReturnType<typeof listContacts>> = [];
-  let activity: Awaited<ReturnType<typeof listRecentActivity>> = [];
-  try {
-    [contacts, activity] = await Promise.all([
-      listContacts(),
-      listRecentActivity(100),
-    ]);
-  } catch {
-    contacts = [];
-    activity = [];
-  }
-
-  const nameById = Object.fromEntries(
-    contacts.map((c) => [c.id, `${c.firstName} ${c.lastName}`]),
-  );
+  const [patients, activity, cases] = await Promise.all([
+    listPatients(),
+    listRecentActivity(100),
+    listCases({ status: "all", limit: 500 }),
+  ]);
+  const nameById = Object.fromEntries(patients.map((p) => [p.id, fullName(p)]));
+  const caseByCall = new Map(cases.filter((c) => c.callActivityId).map((c) => [c.callActivityId!, c.caseNumber]));
 
   return (
-    <div className="mx-auto max-w-4xl px-8 py-8">
-      <header className="mb-6">
-        <h1 className="text-2xl font-semibold">Call Activity</h1>
-        <p className="text-sm text-[var(--muted)]">
-          Calls logged via Zoom Contact Center disposition write-back.
-        </p>
-      </header>
-      <div className="overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--surface)]">
+    <div className="mx-auto max-w-5xl px-8 py-8">
+      <AutoRefresh seconds={10} />
+      <PageHeader
+        title="Call log"
+        subtitle="Calls written back from Zoom Contact Center Smart Embed. Link any call to a case with “+ Case”."
+      />
+      <div className="card overflow-hidden">
         {activity.length === 0 ? (
-          <div className="px-4 py-10 text-center text-sm text-[var(--muted)]">
-            No activity yet. Calls placed or received via the Zoom embed will
-            land here.
-          </div>
+          <EmptyState>No calls yet. Calls placed or received in the Zoom embed show up here.</EmptyState>
         ) : (
-          activity.map((a, i) => (
-            <ActivityRow
-              key={a.id}
-              activity={a}
-              isFirst={i === 0}
-              contactNameById={nameById}
-            />
-          ))
+          activity.map((a) => <ActivityRow key={a.id} activity={a} patientNameById={nameById} caseNumber={caseByCall.get(a.id)} />)
         )}
       </div>
     </div>

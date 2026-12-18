@@ -1,5 +1,5 @@
 {
-  "name": "democrm",
+  "name": "upscript-ehr-demo",
   "version": "0.1.0",
   "private": true,
   "scripts": {
@@ -7,11 +7,12 @@
     "build": "next build --webpack",
     "start": "next start",
     "lint": "eslint",
-    "d1:migrate:local": "wrangler d1 migrations apply democrm-db --local --persist-to $TMPDIR/democrm-wrangler-state",
-    "d1:migrate:remote": "wrangler d1 migrations apply democrm-db --remote",
+    "d1:migrate:local": "wrangler d1 migrations apply DB --local",
+    "d1:migrate:remote": "wrangler d1 migrations apply DB --remote",
     "preview": "opennextjs-cloudflare build && opennextjs-cloudflare preview",
     "deploy": "opennextjs-cloudflare build && opennextjs-cloudflare deploy",
-    "cf-typegen": "wrangler types --env-interface CloudflareEnv cloudflare-env.d.ts"
+    "cf-typegen": "wrangler types --env-interface CloudflareEnv cloudflare-env.d.ts",
+    "typecheck": "next typegen && tsc --noEmit"
   },
   "dependencies": {
     "next": "16.2.6",

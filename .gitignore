@@ -38,6 +38,7 @@ yarn-error.log*
 .env*
 .dev.vars
 .dev.vars.*
+!.dev.vars.example
 
 # vercel
 .vercel

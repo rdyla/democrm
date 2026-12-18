@@ -1,25 +1,22 @@
 import type { NextRequest } from "next/server";
-import {
-  listContacts,
-  getContactById,
-  findContactByPhone,
-  searchContacts,
-  createContact,
-  updateContact,
-  type ContactInput,
-} from "@/lib/contacts";
-import {
-  listRecentActivity,
-  listActivityForContact,
-  appendNoteToActivity,
-} from "@/lib/db";
+import { findPatientsByPhone, fullName, listPatients, resolvePatient, searchPatients } from "@/lib/patients";
+import { addCaseNote, createCase, getCase, listCaseNotes, listCases, updateCase } from "@/lib/cases";
+import { listPrescriptionsForPatient, listVisitsForPatient } from "@/lib/clinical";
+import { appendNoteToActivity, listActivityForPatient, listRecentActivity } from "@/lib/calls";
 import { formatPhone } from "@/lib/phone";
 import { originOf, validateAccessToken } from "@/lib/oauth";
-import type { Contact } from "@/lib/types";
+import {
+  CASE_CATEGORIES,
+  CASE_PRIORITIES,
+  CASE_QUEUES,
+  CASE_STATUSES,
+  type CaseStatus,
+  type Patient,
+} from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
-const SERVER_INFO = { name: "democrm-mcp", version: "0.1.0" } as const;
+const SERVER_INFO = { name: "upscript-ehr-mcp", version: "0.2.0" } as const;
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
   "2024-11-05",
@@ -70,216 +67,208 @@ interface ToolDef {
   handler: (args: Record<string, unknown>) => Promise<unknown>;
 }
 
-function summarize(c: Contact) {
+const MCP_ACTOR = { name: "AI Companion (MCP)", type: "integration" as const };
+
+function s(v: unknown): string | undefined {
+  return typeof v === "string" && v.trim() ? v.trim() : undefined;
+}
+
+function clampLimit(v: unknown, def: number, max: number): number {
+  return typeof v === "number" ? Math.min(Math.max(Math.floor(v), 1), max) : def;
+}
+
+function patientSummary(p: Patient) {
   return {
-    id: c.id,
-    name: `${c.firstName} ${c.lastName}`,
-    title: c.title,
-    company: c.company,
-    phone: c.phone,
-    email: c.email,
+    patientId: p.id,
+    mrn: p.mrn,
+    name: fullName(p),
+    dateOfBirth: p.dateOfBirth,
+    phone: p.phone,
+    primaryProvider: p.primaryProvider,
   };
 }
 
 const TOOLS: Record<string, ToolDef> = {
-  search_contacts: {
+  search_patients: {
     description:
-      "Search the CRM for contacts by name, company, title, or email. Returns summaries; use get_contact for the full record.",
+      "Search patients by name, MRN, email, phone, or date of birth. Returns summaries; use get_patient for the full chart.",
     inputSchema: {
       type: "object",
       properties: {
-        query: {
-          type: "string",
-          description: "Free-text search across first/last name, company, title, email.",
-        },
+        query: { type: "string", description: "Name, MRN (US-100231), phone, email, or DOB." },
         limit: { type: "number", minimum: 1, maximum: 100 },
       },
       required: ["query"],
     },
     handler: async (args) => {
-      const query = String(args.query ?? "").trim();
-      const limit =
-        typeof args.limit === "number"
-          ? Math.min(Math.max(Math.floor(args.limit), 1), 100)
-          : 20;
-      if (!query) return { count: 0, contacts: [] };
-      const results = await searchContacts(query, limit);
-      return { count: results.length, contacts: results.map(summarize) };
+      const query = s(args.query) ?? "";
+      if (!query) return { count: 0, patients: [] };
+      const results = await searchPatients(query, clampLimit(args.limit, 20, 100));
+      return { count: results.length, patients: results.map(patientSummary) };
     },
   },
 
-  get_contact: {
-    description: "Fetch the full record for a single contact by id.",
+  get_patient: {
+    description:
+      "Full patient chart by patient id or MRN: demographics, allergies, current prescriptions, open cases, and visits.",
     inputSchema: {
       type: "object",
-      properties: { id: { type: "string", description: "Contact id (e.g. c-001)." } },
+      properties: { id: { type: "string", description: "Patient id (pt_1003) or MRN (US-100418)." } },
       required: ["id"],
     },
     handler: async (args) => {
-      const id = String(args.id ?? "");
-      const contact = await getContactById(id);
-      if (!contact) return { error: "not_found", id };
-      return contact;
+      const id = s(args.id) ?? "";
+      const patient = await resolvePatient(id);
+      if (!patient) return { error: "not_found", id };
+      const [rxs, cases, visits] = await Promise.all([
+        listPrescriptionsForPatient(patient.id),
+        listCases({ patientId: patient.id, status: "open-any" }),
+        listVisitsForPatient(patient.id),
+      ]);
+      return { ...patient, prescriptions: rxs, openCases: cases, visits };
     },
   },
 
-  find_contact_by_phone: {
+  find_patients_by_phone: {
     description:
-      "Look up a contact by phone number. Accepts any format; normalised to E.164 before matching against both work and mobile numbers.",
+      "Look up patients by phone number (any format; normalised to E.164). May return several patients when a household shares a number.",
     inputSchema: {
       type: "object",
-      properties: {
-        phone: { type: "string", description: "e.g. 415-555-0110 or +14155550110" },
-      },
+      properties: { phone: { type: "string", description: "e.g. 512-555-0134 or +15125550134" } },
       required: ["phone"],
     },
     handler: async (args) => {
-      const phone = String(args.phone ?? "");
-      const contact = await findContactByPhone(phone);
-      if (!contact) return { error: "not_found", phone };
-      return contact;
+      const matches = await findPatientsByPhone(s(args.phone) ?? "");
+      return { count: matches.length, patients: matches.map(patientSummary) };
     },
   },
 
-  list_recent_activity: {
-    description:
-      "List recent call activity from Zoom Contact Center, newest first. Optionally filter by contactId.",
+  list_cases: {
+    description: "List cases, newest first. Filter by patient (id or MRN) and status (open, all, or a specific status).",
     inputSchema: {
       type: "object",
       properties: {
+        patientId: { type: "string" },
+        status: { type: "string", enum: ["open", "all", ...CASE_STATUSES] },
         limit: { type: "number", minimum: 1, maximum: 200 },
-        contactId: { type: "string", description: "If set, only return calls for this contact." },
       },
     },
     handler: async (args) => {
-      const limit =
-        typeof args.limit === "number"
-          ? Math.min(Math.max(Math.floor(args.limit), 1), 200)
-          : 25;
-      const contactId =
-        typeof args.contactId === "string" && args.contactId ? args.contactId : null;
-      const activity = contactId
-        ? await listActivityForContact(contactId, limit)
-        : await listRecentActivity(limit);
-      return { count: activity.length, activity };
+      let patientId: string | undefined;
+      if (s(args.patientId)) {
+        const p = await resolvePatient(s(args.patientId)!);
+        if (!p) return { error: "patient_not_found", patientId: args.patientId };
+        patientId = p.id;
+      }
+      const status = s(args.status) ?? "open";
+      const cases = await listCases({
+        patientId,
+        status: status === "open" ? "open-any" : status === "all" ? "all" : (status as CaseStatus),
+        limit: clampLimit(args.limit, 25, 200),
+      });
+      return { count: cases.length, cases };
     },
   },
 
-  create_contact: {
-    description: "Create a new CRM contact. Only firstName, lastName, phone are required.",
+  get_case: {
+    description: "Case detail with notes, by case number (CS-10421) or id.",
     inputSchema: {
       type: "object",
-      properties: {
-        firstName: { type: "string" },
-        lastName: { type: "string" },
-        title: { type: "string" },
-        company: { type: "string" },
-        industry: { type: "string" },
-        email: { type: "string" },
-        phone: { type: "string" },
-        mobile: { type: "string" },
-        city: { type: "string" },
-        state: { type: "string" },
-        tags: { type: "array", items: { type: "string" } },
-        accountValue: { type: "number" },
-      },
-      required: ["firstName", "lastName", "phone"],
+      properties: { caseNumber: { type: "string" } },
+      required: ["caseNumber"],
     },
     handler: async (args) => {
-      const today = new Date().toISOString().slice(0, 10);
-      const tags = Array.isArray(args.tags)
-        ? (args.tags as unknown[]).filter((t): t is string => typeof t === "string")
-        : [];
-      const input: ContactInput = {
-        firstName: String(args.firstName ?? ""),
-        lastName: String(args.lastName ?? ""),
-        title: String(args.title ?? ""),
-        company: String(args.company ?? ""),
-        industry: String(args.industry ?? ""),
-        email: String(args.email ?? ""),
-        phone: String(args.phone ?? ""),
-        mobile: String(args.mobile ?? ""),
-        city: String(args.city ?? ""),
-        state: String(args.state ?? ""),
-        tags,
-        accountValue:
-          typeof args.accountValue === "number" ? args.accountValue : 0,
-        lastContacted: today,
-      };
-      return await createContact(input);
+      const c = await getCase(s(args.caseNumber) ?? "");
+      if (!c) return { error: "not_found", caseNumber: args.caseNumber };
+      return { ...c, notes: await listCaseNotes(c.id) };
     },
   },
 
-  update_contact: {
-    description: "Update fields on an existing contact. Only fields you pass are changed.",
+  create_case: {
+    description: "Open a case for a patient. The queue is chosen from the category unless given.",
     inputSchema: {
       type: "object",
       properties: {
-        id: { type: "string" },
-        firstName: { type: "string" },
-        lastName: { type: "string" },
-        title: { type: "string" },
-        company: { type: "string" },
-        industry: { type: "string" },
-        email: { type: "string" },
-        phone: { type: "string" },
-        mobile: { type: "string" },
-        city: { type: "string" },
-        state: { type: "string" },
-        tags: { type: "array", items: { type: "string" } },
-        accountValue: { type: "number" },
-        lastContacted: { type: "string", description: "ISO date (YYYY-MM-DD)." },
+        patientId: { type: "string", description: "Patient id or MRN" },
+        subject: { type: "string" },
+        description: { type: "string" },
+        category: { type: "string", enum: [...CASE_CATEGORIES] },
+        priority: { type: "string", enum: [...CASE_PRIORITIES] },
+        queue: { type: "string", enum: [...CASE_QUEUES] },
       },
-      required: ["id"],
+      required: ["patientId", "subject"],
     },
     handler: async (args) => {
-      const id = String(args.id ?? "");
-      const patch: Partial<ContactInput> = {};
-      const stringKeys: (keyof ContactInput)[] = [
-        "firstName",
-        "lastName",
-        "title",
-        "company",
-        "industry",
-        "email",
-        "phone",
-        "mobile",
-        "city",
-        "state",
-        "lastContacted",
-      ];
-      for (const key of stringKeys) {
-        const v = args[key];
-        if (typeof v === "string") patch[key] = v as never;
-      }
-      if (typeof args.accountValue === "number") patch.accountValue = args.accountValue;
-      if (Array.isArray(args.tags)) {
-        patch.tags = (args.tags as unknown[]).filter(
-          (t): t is string => typeof t === "string",
-        );
-      }
-      const updated = await updateContact(id, patch);
-      if (!updated) return { error: "not_found", id };
+      const p = await resolvePatient(s(args.patientId) ?? "");
+      if (!p) return { error: "patient_not_found", patientId: args.patientId };
+      return await createCase({
+        patientId: p.id,
+        subject: s(args.subject) ?? "",
+        description: s(args.description),
+        category: s(args.category),
+        priority: s(args.priority),
+        queue: s(args.queue),
+        channel: "chat",
+        sourceSystem: MCP_ACTOR.name,
+        createdBy: MCP_ACTOR.name,
+        createdByType: "integration",
+      });
+    },
+  },
+
+  update_case: {
+    description: "Update a case's status, priority, queue, or assignee, and optionally add a note.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        caseNumber: { type: "string" },
+        status: { type: "string", enum: [...CASE_STATUSES] },
+        priority: { type: "string", enum: [...CASE_PRIORITIES] },
+        queue: { type: "string" },
+        assignedTo: { type: "string" },
+        note: { type: "string" },
+      },
+      required: ["caseNumber"],
+    },
+    handler: async (args) => {
+      const updated = await updateCase(
+        s(args.caseNumber) ?? "",
+        { status: s(args.status), priority: s(args.priority), queue: s(args.queue), assignedTo: s(args.assignedTo) },
+        MCP_ACTOR,
+      );
+      if (!updated) return { error: "not_found", caseNumber: args.caseNumber };
+      if (s(args.note)) await addCaseNote(updated.id, { author: MCP_ACTOR.name, authorType: MCP_ACTOR.type, body: s(args.note)! });
       return updated;
     },
   },
 
-  log_call_note: {
-    description:
-      "Append a note to a logged call activity (by call_activity id). Useful for adding agent context after a Zoom call.",
+  list_recent_activity: {
+    description: "Recent Zoom Contact Center call activity, newest first. Optionally filter by patientId.",
     inputSchema: {
       type: "object",
       properties: {
-        activityId: { type: "string" },
-        note: { type: "string" },
+        limit: { type: "number", minimum: 1, maximum: 200 },
+        patientId: { type: "string" },
       },
+    },
+    handler: async (args) => {
+      const limit = clampLimit(args.limit, 25, 200);
+      const patientId = s(args.patientId);
+      const activity = patientId ? await listActivityForPatient(patientId, limit) : await listRecentActivity(limit);
+      return { count: activity.length, activity };
+    },
+  },
+
+  log_call_note: {
+    description: "Append a note to a logged call (by call activity id).",
+    inputSchema: {
+      type: "object",
+      properties: { activityId: { type: "string" }, note: { type: "string" } },
       required: ["activityId", "note"],
     },
     handler: async (args) => {
-      const id = String(args.activityId ?? "");
-      const note = String(args.note ?? "");
-      const updated = await appendNoteToActivity(id, note);
-      if (!updated) return { error: "not_found", activityId: id };
+      const updated = await appendNoteToActivity(s(args.activityId) ?? "", s(args.note) ?? "");
+      if (!updated) return { error: "not_found", activityId: args.activityId };
       return updated;
     },
   },
@@ -288,41 +277,35 @@ const TOOLS: Record<string, ToolDef> = {
 // ---------- Resources ----------
 
 async function listResources() {
-  const all = await listContacts();
+  const all = await listPatients();
   return [
     {
-      uri: "crm://contacts",
-      name: "All contacts",
-      description: "Complete contact list as JSON.",
+      uri: "ehr://patients",
+      name: "All patients",
+      description: "Patient roster (summaries) as JSON.",
       mimeType: "application/json",
     },
-    ...all.map((c) => ({
-      uri: `crm://contact/${c.id}`,
-      name: `${c.firstName} ${c.lastName} — ${c.company}`,
-      description: `${c.title} · ${formatPhone(c.phone)}`,
+    ...all.map((p) => ({
+      uri: `ehr://patient/${p.id}`,
+      name: `${fullName(p)} — ${p.mrn}`,
+      description: `DOB ${p.dateOfBirth} · ${formatPhone(p.phone)}`,
       mimeType: "application/json",
     })),
   ];
 }
 
 async function readResource(uri: string) {
-  if (uri === "crm://contacts") {
-    const all = await listContacts();
+  if (uri === "ehr://patients") {
+    const all = await listPatients();
     return {
-      contents: [
-        { uri, mimeType: "application/json", text: JSON.stringify(all, null, 2) },
-      ],
+      contents: [{ uri, mimeType: "application/json", text: JSON.stringify(all.map(patientSummary), null, 2) }],
     };
   }
-  const m = /^crm:\/\/contact\/(.+)$/.exec(uri);
+  const m = /^ehr:\/\/patient\/(.+)$/.exec(uri);
   if (m) {
-    const c = await getContactById(m[1]);
-    if (!c) throw new Error(`resource not found: ${uri}`);
-    return {
-      contents: [
-        { uri, mimeType: "application/json", text: JSON.stringify(c, null, 2) },
-      ],
-    };
+    const p = await resolvePatient(m[1]);
+    if (!p) throw new Error(`resource not found: ${uri}`);
+    return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(p, null, 2) }] };
   }
   throw new Error(`unknown resource: ${uri}`);
 }
@@ -351,7 +334,7 @@ async function dispatch(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
             prompts: { listChanged: false },
           },
           instructions:
-            "Acme CRM, exposed over MCP. Use search_contacts to find people, get_contact / find_contact_by_phone for the full record, list_recent_activity to review Zoom Contact Center calls, and the crm:// resources to attach contact records as context.",
+            "UpScript EHR (demo, fictional data) exposed over MCP. Use search_patients / find_patients_by_phone to locate a patient, get_patient for the chart, list_cases / get_case / create_case / update_case for case management, and list_recent_activity for Zoom Contact Center calls. ehr:// resources attach patient records as context.",
         });
       }
 
@@ -409,9 +392,9 @@ async function dispatch(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
         return ok(id, {
           resourceTemplates: [
             {
-              uriTemplate: "crm://contact/{id}",
-              name: "Contact",
-              description: "A single contact record by id.",
+              uriTemplate: "ehr://patient/{id}",
+              name: "Patient",
+              description: "A single patient record by id or MRN.",
               mimeType: "application/json",
             },
           ],

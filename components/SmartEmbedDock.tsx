@@ -1,11 +1,12 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 
-const ZOOM_EMBED_BASE =
-  process.env.NEXT_PUBLIC_ZOOM_EMBED_URL ?? "https://zoom.us/cci/callbar/crm/";
+const ZOOM_EMBED_BASE = process.env.NEXT_PUBLIC_ZOOM_EMBED_URL ?? "https://zoom.us/cci/callbar/crm/";
 const ZOOM_ORIGIN = "https://zoom.us";
+// Entity name echoed back by the embed on write-back (objectRecord / user.entity).
 const ENTITY_TYPE = "Contact";
 
 interface ZoomMessage {
@@ -22,15 +23,39 @@ interface LogEntry {
 
 interface DialDetail {
   phoneNumber: string;
-  contactId: string;
+  patientId: string;
   name?: string;
   email?: string;
 }
 
+interface PatientMatch {
+  patientId: string;
+  name: string;
+  mrn: string;
+  phone: string;
+  email: string;
+  dateOfBirth: string;
+  openCaseCount: number;
+}
+
+interface WrapUp {
+  activityId: string;
+  patientId: string | null;
+  phone: string;
+  linkedCases: string[];
+}
+
 declare global {
   interface WindowEventMap {
-    "democrm:dial": CustomEvent<DialDetail>;
+    "ehr:dial": CustomEvent<DialDetail>;
   }
+}
+
+interface Ctx {
+  router: ReturnType<typeof useRouter>;
+  iframeRef: React.RefObject<HTMLIFrameElement | null>;
+  onWrapUp: (w: WrapUp) => void;
+  logOut: (m: ZoomMessage) => void;
 }
 
 export function SmartEmbedDock() {
@@ -40,43 +65,41 @@ export function SmartEmbedDock() {
   const [log, setLog] = useState<LogEntry[]>([]);
   const [ready, setReady] = useState(false);
   const [src, setSrc] = useState<string | null>(null);
+  const [wrapUp, setWrapUp] = useState<WrapUp | null>(null);
 
   useEffect(() => {
     // Derive ?origin= from the parent's actual location (client-only) so the
-    // same code works on localhost, workers.dev, and the custom domain.
+    // same code works on localhost, workers.dev, and a custom domain.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setSrc(`${ZOOM_EMBED_BASE}?origin=${encodeURIComponent(window.location.origin)}`);
   }, []);
 
   useEffect(() => {
+    const push = (entry: LogEntry) => setLog((prev) => [entry, ...prev].slice(0, 80));
+    const ctx: Ctx = {
+      router,
+      iframeRef,
+      onWrapUp: (w) => setWrapUp((prev) => (prev?.activityId === w.activityId && w.linkedCases.length === 0 ? prev : w)),
+      logOut: (m) => push({ ts: Date.now(), type: m.type, data: m.data, direction: "out" }),
+    };
+
     function onMessage(e: MessageEvent) {
+      // Never trust a postMessage from anything other than the Zoom embed.
       if (e.origin !== ZOOM_ORIGIN) return;
       const msg = e.data as ZoomMessage | undefined;
       if (!msg || typeof msg.type !== "string") return;
-
-      setLog((prev) =>
-        [
-          { ts: Date.now(), type: msg.type, data: msg.data, direction: "in" as const },
-          ...prev,
-        ].slice(0, 80),
-      );
-
-      handleEmbedMessage(msg, { router, iframeRef });
+      push({ ts: Date.now(), type: msg.type, data: msg.data, direction: "in" });
+      handleEmbedMessage(msg, ctx);
     }
 
-    window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
-  }, [router]);
-
-  useEffect(() => {
     function onDial(e: Event) {
       const detail = (e as CustomEvent<DialDetail>).detail;
       if (!detail?.phoneNumber) return;
-      // Per the official ZCC docs, host-initiated click-to-dial uses `onclicktoact`.
+      // Host-initiated click-to-dial: the wire name is exactly `onclicktoact`.
       const message: ZoomMessage = {
         type: "onclicktoact",
         data: {
-          id: detail.contactId,
+          id: detail.patientId,
           name: detail.name ?? "",
           phone: detail.phoneNumber,
           email: detail.email ?? "",
@@ -84,39 +107,36 @@ export function SmartEmbedDock() {
         },
       };
       postToEmbed(iframeRef.current, message);
-      setLog((prev) =>
-        [
-          {
-            ts: Date.now(),
-            type: message.type,
-            data: message.data,
-            direction: "out" as const,
-          },
-          ...prev,
-        ].slice(0, 80),
-      );
+      ctx.logOut(message);
     }
-    window.addEventListener("democrm:dial", onDial);
-    return () => window.removeEventListener("democrm:dial", onDial);
-  }, []);
+
+    window.addEventListener("message", onMessage);
+    window.addEventListener("ehr:dial", onDial);
+    return () => {
+      window.removeEventListener("message", onMessage);
+      window.removeEventListener("ehr:dial", onDial);
+    };
+  }, [router]);
 
   return (
-    <aside className="flex h-screen flex-col border-l border-[var(--border)] bg-[var(--surface)]">
-      <div className="flex items-center justify-between border-b border-[var(--border)] px-4 py-3">
+    <aside className="flex h-screen flex-col border-l border-border bg-surface">
+      <div className="flex items-center justify-between border-b border-border px-4 py-3">
         <div className="flex items-center gap-2">
-          <span className="inline-flex h-2 w-2 rounded-full bg-emerald-500" />
-          <span className="text-sm font-semibold">Agent Workspace</span>
+          <span className="inline-flex h-2 w-2 rounded-full bg-brand" />
+          <span className="text-sm font-semibold">Zoom Contact Center</span>
         </div>
         <button
           type="button"
           onClick={() => setDebugOpen((v) => !v)}
-          className="rounded border border-[var(--border)] px-2 py-1 text-[10px] uppercase tracking-wider text-[var(--muted)] hover:bg-slate-50"
+          className="rounded-md border border-border px-2 py-1 text-[10px] uppercase tracking-wider text-muted hover:bg-background"
         >
           {debugOpen ? "Hide log" : "Event log"}
         </button>
       </div>
 
-      <div className="relative flex-1 overflow-hidden bg-black">
+      {wrapUp && <WrapUpCard wrapUp={wrapUp} onDismiss={() => setWrapUp(null)} />}
+
+      <div className="relative flex-1 overflow-hidden bg-slate-950">
         {src && (
           <iframe
             ref={iframeRef}
@@ -137,11 +157,9 @@ export function SmartEmbedDock() {
       </div>
 
       {debugOpen && (
-        <div className="max-h-80 overflow-y-auto border-t border-[var(--border)] bg-slate-950 p-3 font-mono text-[10px] text-slate-200">
+        <div className="max-h-80 overflow-y-auto border-t border-border bg-slate-950 p-3 font-mono text-[10px] text-slate-200">
           <div className="mb-2 flex items-center justify-between">
-            <span className="text-slate-400">
-              postMessage log (origin {ZOOM_ORIGIN})
-            </span>
+            <span className="text-slate-400">postMessage log (origin {ZOOM_ORIGIN})</span>
             <button
               type="button"
               onClick={() => setLog([])}
@@ -151,27 +169,15 @@ export function SmartEmbedDock() {
             </button>
           </div>
           {log.length === 0 ? (
-            <div className="text-slate-500">
-              No events yet. Have the embed sign in, then place a call.
-            </div>
+            <div className="text-slate-500">No events yet. Sign in to the embed, then place a call.</div>
           ) : (
             log.map((entry, i) => (
               <div key={i} className="mb-1 break-all">
-                <span
-                  className={
-                    entry.direction === "in"
-                      ? "text-emerald-400"
-                      : "text-amber-400"
-                  }
-                >
+                <span className={entry.direction === "in" ? "text-emerald-400" : "text-amber-400"}>
                   {entry.direction === "in" ? "←" : "→"} {entry.type}
                 </span>{" "}
-                <span className="text-slate-500">
-                  {new Date(entry.ts).toLocaleTimeString()}
-                </span>
-                <pre className="mt-0.5 whitespace-pre-wrap text-slate-300">
-                  {safeStringify(entry.data)}
-                </pre>
+                <span className="text-slate-500">{new Date(entry.ts).toLocaleTimeString()}</span>
+                <pre className="mt-0.5 whitespace-pre-wrap text-slate-300">{safeStringify(entry.data)}</pre>
               </div>
             ))
           )}
@@ -181,9 +187,44 @@ export function SmartEmbedDock() {
   );
 }
 
+function WrapUpCard({ wrapUp, onDismiss }: { wrapUp: WrapUp; onDismiss: () => void }) {
+  const newCaseHref = `/cases/new?${new URLSearchParams({
+    activityId: wrapUp.activityId,
+    ...(wrapUp.patientId ? { patientId: wrapUp.patientId } : {}),
+  })}`;
+  return (
+    <div className="border-b border-emerald-200 bg-brand-tint px-4 py-3">
+      <div className="mb-2 flex items-start justify-between gap-2">
+        <div>
+          <div className="text-xs font-semibold text-brand-dark">Call wrap-up</div>
+          <div className="text-[11px] text-muted">Call logged to the chart{wrapUp.phone ? ` · ${wrapUp.phone}` : ""}.</div>
+        </div>
+        <button type="button" onClick={onDismiss} className="text-xs text-muted hover:text-foreground" aria-label="Dismiss wrap-up">
+          ✕
+        </button>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {wrapUp.linkedCases.map((n) => (
+          <Link key={n} href={`/cases/${n}`} className="btn-secondary px-2.5 py-1 text-xs">
+            Open {n}
+          </Link>
+        ))}
+        <Link href={newCaseHref} className="btn-primary px-2.5 py-1 text-xs">
+          + Create case from call
+        </Link>
+      </div>
+    </div>
+  );
+}
+
 function postToEmbed(iframe: HTMLIFrameElement | null, message: ZoomMessage) {
   if (!iframe?.contentWindow) return;
   iframe.contentWindow.postMessage(message, ZOOM_ORIGIN);
+}
+
+function reply(ctx: Ctx, message: ZoomMessage) {
+  postToEmbed(ctx.iframeRef.current, message);
+  ctx.logOut(message);
 }
 
 function safeStringify(v: unknown): string {
@@ -194,51 +235,38 @@ function safeStringify(v: unknown): string {
   }
 }
 
-function handleEmbedMessage(
-  msg: ZoomMessage,
-  ctx: {
-    router: ReturnType<typeof useRouter>;
-    iframeRef: React.RefObject<HTMLIFrameElement | null>;
-  },
-) {
+function handleEmbedMessage(msg: ZoomMessage, ctx: Ctx) {
   switch (msg.type) {
     case "zcc-init-config-request":
-      postToEmbed(ctx.iframeRef.current, {
-        type: "zcc-init-config-response",
-        data: { phone: { screenPopEvent: "RINGING" } },
-      });
+      reply(ctx, { type: "zcc-init-config-response", data: { phone: { screenPopEvent: "RINGING" } } });
       return;
 
     case "zcc-contact-search-event": {
-      // Embed asks us to resolve a phone number or email; respond with a
-      // single matched contact (or empty match).
+      // Agent typed in the embed's search box: reply with a single best match (or {}).
       const query = extractQuery(msg.data);
-      if (query) void respondContactSearch(query, ctx.iframeRef);
+      if (query) void respondContactSearch(query, ctx);
       return;
     }
 
     case "zcc-incomingPhone-request": {
-      // Embed received an inbound voice or SMS engagement; respond with an
-      // ARRAY of matched contacts. The agent picks one which then triggers
-      // a `zcc-screen-pop` with that contact's id.
+      // Inbound engagement: reply with an ARRAY of matches. Households often
+      // share a number, so the agent may get a pick list; their choice comes
+      // back as `zcc-screen-pop`.
       const phone = extractIncomingPhone(msg.data);
-      if (phone) void respondIncomingPhone(phone, ctx.iframeRef);
+      if (phone) void respondIncomingPhone(phone, ctx);
       return;
     }
 
     case "zcc-screen-pop": {
-      // Agent has selected a contact from the multi-match list; payload is
-      // { id } — navigate directly, no phone re-lookup needed.
       const id = extractId(msg.data);
-      if (id) ctx.router.push(`/contacts/${id}?via=screenpop`);
+      if (id) ctx.router.push(`/patients/${id}?via=screenpop`);
       return;
     }
 
     case "zcc-call-ringing":
     case "zcc-call-connected": {
-      // Pop based on the `from` field of the engagement.
       const phone = extractPhone(msg.data);
-      if (phone) void phoneScreenPop(phone, ctx.router);
+      if (phone) void phoneScreenPop(phone, ctx);
       return;
     }
 
@@ -246,37 +274,33 @@ function handleEmbedMessage(
     case "zcc-phone-call-log":
     case "zcc-call-recording":
     case "zcc-engagement-log-url":
-      void writeBackActivity(msg);
+      void writeBackActivity(msg, ctx);
       return;
   }
 }
 
+function asRecord(data: unknown): Record<string, unknown> | null {
+  return data && typeof data === "object" ? (data as Record<string, unknown>) : null;
+}
+
 function extractQuery(data: unknown): string | null {
-  if (!data || typeof data !== "object") return null;
-  const d = data as Record<string, unknown>;
-  const q = d.query;
-  if (typeof q === "string" && q.length > 0) return q;
-  // Fall back to phone if query missing (defensive).
-  return extractPhone(data);
+  const q = asRecord(data)?.query;
+  return typeof q === "string" && q.length > 0 ? q : extractPhone(data);
 }
 
 function extractId(data: unknown): string | null {
-  if (!data || typeof data !== "object") return null;
-  const d = data as Record<string, unknown>;
-  const v = d.id;
+  const v = asRecord(data)?.id;
   return typeof v === "string" && v.length > 0 ? v : null;
 }
 
 function extractIncomingPhone(data: unknown): string | null {
-  if (!data || typeof data !== "object") return null;
-  const d = data as Record<string, unknown>;
-  const v = d.incomingPhoneNumber;
+  const v = asRecord(data)?.incomingPhoneNumber;
   return typeof v === "string" && v.length > 0 ? v : extractPhone(data);
 }
 
 function extractPhone(data: unknown): string | null {
-  if (!data || typeof data !== "object") return null;
-  const d = data as Record<string, unknown>;
+  const d = asRecord(data);
+  if (!d) return null;
   for (const key of ["from", "phoneNumber", "phone", "to", "callerNumber", "number"]) {
     const v = d[key];
     if (typeof v === "string" && v.length > 0) return v;
@@ -284,81 +308,74 @@ function extractPhone(data: unknown): string | null {
   return null;
 }
 
-interface ContactLookup {
-  contactId: string | null;
-  name?: string;
-  company?: string;
-  phone?: string;
-  email?: string;
-}
-
-async function lookupContact(phoneOrQuery: string): Promise<ContactLookup | null> {
+async function lookupPatients(phone: string): Promise<PatientMatch[]> {
   try {
-    const r = await fetch(
-      `/api/contacts/lookup?phone=${encodeURIComponent(phoneOrQuery)}`,
-    );
-    if (!r.ok) return null;
-    return (await r.json()) as ContactLookup;
+    const r = await fetch(`/api/patients/lookup?phone=${encodeURIComponent(phone)}`);
+    if (!r.ok) return [];
+    const body = (await r.json()) as { matches?: PatientMatch[] };
+    return body.matches ?? [];
   } catch {
-    return null;
+    return [];
   }
 }
 
-async function respondContactSearch(
-  query: string,
-  iframeRef: React.RefObject<HTMLIFrameElement | null>,
-) {
-  const res = await lookupContact(query);
-  postToEmbed(iframeRef.current, {
+function toEmbedRecord(m: PatientMatch, fallbackPhone: string) {
+  return {
+    id: m.patientId,
+    name: `${m.name} · ${m.mrn}`,
+    phone: m.phone || fallbackPhone,
+    email: m.email,
+    entity: ENTITY_TYPE,
+  };
+}
+
+async function respondContactSearch(query: string, ctx: Ctx) {
+  const matches = await lookupPatients(query);
+  reply(ctx, {
     type: "zcc-contact-search-response",
-    data: res?.contactId
-      ? {
-          id: res.contactId,
-          name: res.name ?? "",
-          phone: res.phone ?? query,
-          email: res.email ?? "",
-          entity: ENTITY_TYPE,
-        }
-      : {},
+    data: matches[0] ? toEmbedRecord(matches[0], query) : {},
   });
 }
 
-async function respondIncomingPhone(
-  phone: string,
-  iframeRef: React.RefObject<HTMLIFrameElement | null>,
-) {
-  const res = await lookupContact(phone);
-  postToEmbed(iframeRef.current, {
+async function respondIncomingPhone(phone: string, ctx: Ctx) {
+  const matches = await lookupPatients(phone);
+  reply(ctx, {
     type: "zcc-incomingPhone-response",
-    data: res?.contactId
-      ? [
-          {
-            id: res.contactId,
-            name: res.name ?? "",
-            phone: res.phone ?? phone,
-            email: res.email ?? "",
-            entity: ENTITY_TYPE,
-          },
-        ]
-      : [],
+    data: matches.map((m) => toEmbedRecord(m, phone)),
   });
 }
 
-async function phoneScreenPop(
-  phone: string,
-  router: ReturnType<typeof useRouter>,
-) {
-  const res = await lookupContact(phone);
-  if (res?.contactId) router.push(`/contacts/${res.contactId}?via=screenpop`);
+async function phoneScreenPop(phone: string, ctx: Ctx) {
+  const matches = await lookupPatients(phone);
+  if (matches.length === 1) {
+    ctx.router.push(`/patients/${matches[0].patientId}?via=screenpop`);
+  } else if (matches.length > 1) {
+    // Shared number: show every patient on it so the agent can verify DOB.
+    ctx.router.push(`/patients?q=${encodeURIComponent(phone)}`);
+  }
 }
 
-async function writeBackActivity(msg: ZoomMessage) {
+async function writeBackActivity(msg: ZoomMessage, ctx: Ctx) {
   try {
-    await fetch("/api/activity", {
+    const r = await fetch("/api/activity", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ source: msg.type, payload: msg.data }),
     });
+    if (!r.ok) return;
+    const body = (await r.json()) as {
+      activity?: { id: string; patientId: string | null; phoneNumber: string };
+      linkedCases?: string[];
+    };
+    if (body.activity && (msg.type === "zcc-call-ended" || msg.type === "zcc-phone-call-log")) {
+      ctx.onWrapUp({
+        activityId: body.activity.id,
+        patientId: body.activity.patientId,
+        phone: body.activity.phoneNumber === "unknown" ? "" : body.activity.phoneNumber,
+        linkedCases: body.linkedCases ?? [],
+      });
+    }
+    ctx.router.refresh();
   } catch {
     // ignore — UI continues
   }

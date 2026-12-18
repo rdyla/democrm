@@ -1,10 +1,11 @@
 import type { NextRequest } from "next/server";
-import { findContactByPhone } from "@/lib/contacts";
+import { findPatientsByPhone } from "@/lib/patients";
+import { linkCallToEngagementCases, listCases } from "@/lib/cases";
 import {
   insertCallActivity,
   listRecentActivity,
   updateCallActivityByEngagementId,
-} from "@/lib/db";
+} from "@/lib/calls";
 import type {
   CallDirection,
   CallDisposition,
@@ -23,7 +24,7 @@ interface IncomingPayload {
   payload?: unknown;
   direction?: CallDirection;
   phoneNumber?: string;
-  contactId?: string;
+  patientId?: string;
   durationSeconds?: number;
   disposition?: CallDisposition;
   notes?: string;
@@ -36,21 +37,23 @@ export async function POST(request: NextRequest) {
   const inferred = inferFromZoomMessage(body);
   const direction: CallDirection = body.direction ?? inferred.direction;
   const phoneNumber = body.phoneNumber ?? inferred.phoneNumber ?? "unknown";
-  let contactId: string | null = body.contactId ?? inferred.contactId ?? null;
-  if (!contactId && phoneNumber !== "unknown") {
-    const match = await findContactByPhone(phoneNumber);
-    contactId = match?.id ?? null;
+  let patientId: string | null = body.patientId ?? inferred.patientId ?? null;
+  if (!patientId && phoneNumber !== "unknown") {
+    // Only auto-associate on an unambiguous match; shared household numbers
+    // are left for the agent to resolve.
+    const matches = await findPatientsByPhone(phoneNumber);
+    patientId = matches.length === 1 ? matches[0].id : null;
   }
   const zoomEngagementId =
     body.zoomEngagementId ?? inferred.zoomEngagementId ?? null;
 
   if (zoomEngagementId) {
     // Only patch fields we actually resolved — never overwrite an
-    // existing contact_id with null when a later event lacks contact data.
+    // existing patient_id with null when a later event lacks patient data.
     const patch: Parameters<typeof updateCallActivityByEngagementId>[1] = {
       rawEvent: body.payload,
     };
-    if (contactId) patch.contactId = contactId;
+    if (patientId) patch.patientId = patientId;
     const duration = body.durationSeconds ?? inferred.durationSeconds;
     if (duration !== undefined) patch.durationSeconds = duration;
     const disposition = body.disposition ?? inferred.disposition;
@@ -60,11 +63,18 @@ export async function POST(request: NextRequest) {
     if (inferred.endedAt !== undefined) patch.endedAt = inferred.endedAt;
 
     const updated = await updateCallActivityByEngagementId(zoomEngagementId, patch);
-    if (updated) return Response.json({ activity: updated, updated: true });
+    if (updated) {
+      await linkCallToEngagementCases(zoomEngagementId, updated.id, updated.patientId);
+      return Response.json({
+        activity: updated,
+        updated: true,
+        linkedCases: await linkedCaseNumbers(zoomEngagementId),
+      });
+    }
   }
 
   const activity = await insertCallActivity({
-    contactId,
+    patientId,
     direction,
     phoneNumber,
     durationSeconds: body.durationSeconds ?? inferred.durationSeconds,
@@ -75,7 +85,21 @@ export async function POST(request: NextRequest) {
     zoomEngagementId,
     rawEvent: body.payload ?? body,
   });
-  return Response.json({ activity, inserted: true });
+  // A virtual agent / flow may already have opened a case during this
+  // engagement (via /api/v1/cases); attach the call record to it.
+  if (zoomEngagementId) {
+    await linkCallToEngagementCases(zoomEngagementId, activity.id, activity.patientId);
+  }
+  return Response.json({
+    activity,
+    inserted: true,
+    linkedCases: zoomEngagementId ? await linkedCaseNumbers(zoomEngagementId) : [],
+  });
+}
+
+async function linkedCaseNumbers(engagementId: string): Promise<string[]> {
+  const cases = await listCases({ engagementId, status: "all", limit: 5 });
+  return cases.map((c) => c.caseNumber);
 }
 
 interface ZccCallLog {
@@ -110,7 +134,7 @@ function inferFromZoomMessage(body: IncomingPayload): {
   endedAt: number | undefined;
   startedAt: number | undefined;
   zoomEngagementId: string | undefined;
-  contactId: string | undefined;
+  patientId: string | undefined;
 } {
   const payload = (body.payload ?? {}) as Record<string, unknown> & ZccCallLog;
   const source = body.source ?? "";
@@ -144,10 +168,10 @@ function inferFromZoomMessage(body: IncomingPayload): {
     ]) ?? null;
   }
 
-  // Contact id: the embed echoes back the id we previously sent via
+  // Patient id: the embed echoes back the id we previously sent via
   // onclicktoact / contact-search-response under `user.id`. This is the
   // most reliable signal.
-  const contactId = payload.user?.id;
+  const patientId = payload.user?.id;
 
   const durationSeconds =
     obj?.callDuration ?? pickNumber(payload, ["duration", "durationSeconds"]);
@@ -177,7 +201,7 @@ function inferFromZoomMessage(body: IncomingPayload): {
     startedAt,
     endedAt,
     zoomEngagementId,
-    contactId: typeof contactId === "string" && contactId.length > 0 ? contactId : undefined,
+    patientId: typeof patientId === "string" && patientId.length > 0 ? patientId : undefined,
   };
 }
 
