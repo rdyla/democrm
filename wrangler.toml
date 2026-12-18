@@ -8,12 +8,11 @@ assets = { directory = ".open-next/assets", binding = "ASSETS" }
 
 # This branch has its OWN database. Migration 0005 drops the CRM `contacts`
 # table, so never point it at the generic democrm-db.
-# Create it once with:  npx wrangler d1 create upscript-ehr-db
-# then paste the returned database_id below (local dev works with the placeholder).
+# Created 2026-12-17 with: npx wrangler d1 create upscript-ehr-db
 [[d1_databases]]
 binding = "DB"
 database_name = "upscript-ehr-db"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "4168bbc8-6f98-46ba-acc0-33dacee1aaed"
 migrations_dir = "migrations"
 
 [observability]

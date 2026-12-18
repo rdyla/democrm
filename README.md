@@ -28,15 +28,15 @@ Open the app and click **Load demo data** (or **Integrations → Reset demo data
 
 ## Deploying (separate Worker + database)
 
+Live at **https://upscript-ehr-demo.itcontact-521.workers.dev** (Worker `upscript-ehr-demo`, D1 `upscript-ehr-db`, both separate from the CRM demo).
+
 ```bash
-npx wrangler login
-npx wrangler d1 create upscript-ehr-db          # paste database_id into wrangler.toml
-npm run d1:migrate:remote
-npx wrangler secret put EHR_API_KEY
-npm run deploy                                   # Worker name: upscript-ehr-demo
+npm run d1:migrate:remote        # after adding a migration
+npm run deploy                   # stop `npm run dev` first (shared local D1 state)
+npx wrangler secret put EHR_API_KEY   # to rotate the API key
 ```
 
-`wrangler.toml` ships with a placeholder `database_id` so a deploy can't accidentally hit the CRM demo's database. Stop `npm run dev` before deploying (both use the local D1 state).
+After a deploy to a fresh database, open the site and click **Load demo data**.
 
 ## Demo script
 
@@ -105,6 +105,8 @@ All messages are `{ type: string, data: any }`. **Always validate `event.origin 
 | `onclicktoact` | User clicked a Call button | `{ id, name, phone, email, userEntity: "Contact" }` |
 
 Gotchas worth memorizing:
+
+- The domain in the Zoom Smart Embed integration config must match `window.location.origin` exactly: `https://host`, **no trailing slash**. A mismatch only shows up after sign-in, as "Integration configuration not exist or user clientIntegration not match" / "Contact Center isn't loading".
 
 - `onclicktoact` is the exact wire name. Not `clickToDial`, not `click_to_dial`. The embed silently drops anything else.
 - Outbound uses `userEntity`; the embed echoes it back as `entity` inside `objectRecord` on write-back. Mismatched names are a common cause of "the call goes through but no log appears."
