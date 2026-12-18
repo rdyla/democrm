@@ -63,6 +63,25 @@ npm run -s zcc -- PATCH /contact_center/queues/<queueId> @change.json
 
 The Packet Fusion tenant is shared. Only change the demo's own resources (the "Dyla" flows and queues).
 
+### The UpScript IVR (voice flow)
+
+`scripts/zcc-ivr.mjs` generates the demo IVR and publishes it as a new version of the "Dyla" voice flow (entry point +1 714-805-8650). It looks up the queue and variable IDs by name, so nothing tenant-specific is hard-coded. Without `--apply` it only builds the JSON into `.zcc-backups/` (git-ignored) and changes nothing.
+
+```bash
+node --env-file=.env.zoom.session --env-file=.env.deploy scripts/zcc-ivr.mjs           # plan
+node --env-file=.env.zoom.session --env-file=.env.deploy scripts/zcc-ivr.mjs --apply   # deploy
+```
+
+What a caller hears and what the flow does:
+
+1. **Welcome**, then **LookupCaller** (`GET /patients/lookup?phone=<ANI>`).
+2. If the number matches one or more patients: **AskDOB** (8 digits), then **VerifyDOB** (`POST /patients/verify`). A shared number (the Delgados) is resolved by DOB. The caller gets two tries, and nothing patient-specific is said before verification.
+3. Verified with an open case: "I see an open case, C S 1 0 4 2 1, about …" **1** attaches this call to it (`PATCH /cases/{id}` with the engagement ID and a note). **2** goes to the reason menu.
+4. **ReasonMenu**: 1 Rx status/refill, 2 order/shipping, 3 side effects, 4 billing, 0 other. **CreateCase** (`POST /cases`, `channel: ivr`, engagement ID). Verified Rx and shipping callers hear their order status read back. Side effects get the 911 disclaimer and land in Clinical Review.
+5. **Announce** ("I've opened case … connecting you with our Pharmacy team"), then **RouteByTeam**. Each team has its own RouteTo widget. In the demo they all point at Dyla Voice; in production each would be that team's queue.
+
+Any API failure goes to **SystemIssue**, then Patient Support, so callers are never dropped. Flow state lives in the `UpScriptIVR` variable group. `ivrSummary`, `caseNumber`, `targetTeam`, `patientName`, `mrn` and `verified` are meant for the agent's engagement panel (check "Show in engagement section" in the admin if they don't appear). The EHR API key is the masked `ehrApiKey` variable, never in the flow itself.
+
 ## REST API
 
 Base URL `https://<host>/api/v1`. Auth: `x-api-key: <EHR_API_KEY>` (or `Authorization: Bearer <key>`). Optional `x-client-name` header labels the caller in the request log and case notes. OpenAPI 3.0: `GET /api/v1/openapi.json` (public; import into Postman or a ZVA tool).
